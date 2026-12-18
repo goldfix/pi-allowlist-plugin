@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import {
   evaluate,
   hasHeredoc,
+  hasRedirection,
   mcpPartsOf,
-  mcpServerOf,
+  normalizeShellSegment,
   normalizeCustomRule,
   parseRule,
   shellKindOf,
   splitCommands,
+  stripHarmlessRedirections,
   wildcardMatch,
 } from "../extensions/allowlist-gate/policy.ts";
 
@@ -115,24 +117,51 @@ describe("splitCommands", () => {
   // Regressions: a quote char inside text the shell ignores must not open a phantom
   // string that swallows the commands after it (an under-split lets them ride an allow rule).
   it("a comment is inert: an apostrophe or quote in it does not swallow the next line", () => {
-    assert.deepEqual(splitCommands("ls # it's\nrm -rf x"), ["ls # it's", "rm -rf x"]);
-    assert.deepEqual(splitCommands('ls # say "hi\nrm -rf x'), ['ls # say "hi', "rm -rf x"]);
-    assert.deepEqual(splitCommands("ls;# c\nrm x"), ["ls", "# c", "rm x"]);
-    assert.deepEqual(splitCommands("echo a #b; c"), ["echo a #b; c"]); // `;` is inside the comment
+    assert.deepEqual(splitCommands("ls # it's\nrm -rf x"), ["ls", "rm -rf x"]);
+    assert.deepEqual(splitCommands('ls # say "hi\nrm -rf x'), ["ls", "rm -rf x"]);
+    assert.deepEqual(splitCommands("echo a #b; c"), ["echo a"]); // `;` is inside the comment
+  });
+  it("comments are dropped: a comment-only line is no segment at all", () => {
+    assert.deepEqual(splitCommands("# list files\nls -la"), ["ls -la"]);
+    assert.deepEqual(splitCommands("ls;# c\nrm x"), ["ls", "rm x"]);
+    assert.deepEqual(splitCommands("echo $(# c\nrm x)"), ["rm x", "echo $(# c\nrm x)"]);
   });
   it("# only starts a comment at the start of a word", () => {
     assert.deepEqual(splitCommands("echo a#b; rm x"), ["echo a#b", "rm x"]);
     assert.deepEqual(splitCommands("echo $#; rm x"), ["echo $#", "rm x"]);
+    assert.deepEqual(splitCommands("echo ${#x}; rm x"), ["echo ${#x}", "rm x"]);
     assert.deepEqual(splitCommands("echo a\\ #b; rm x"), ["echo a\\ #b", "rm x"]); // escaped space
     assert.deepEqual(splitCommands("echo '#'; rm x"), ["echo '#'", "rm x"]);
+    assert.deepEqual(splitCommands("echo a >#b"), ["echo a >#b"]); // kept: it still asks (redirection)
   });
   it("posix $'…' strings honor \\' as an escaped quote", () => {
     assert.deepEqual(splitCommands("echo $'it\\'s'; rm -rf x"), ["echo $'it\\'s'", "rm -rf x"]);
     assert.deepEqual(splitCommands("echo 'a'; rm x"), ["echo 'a'", "rm x"]); // plain quotes unchanged
   });
   it("powershell: <# … #> block comments are inert", () => {
-    assert.deepEqual(splitCommands("ls <# it's #>; rm -rf x", "powershell"), ["ls <# it's #>", "rm -rf x"]);
-    assert.deepEqual(splitCommands("ls # it's\nrm x", "powershell"), ["ls # it's", "rm x"]);
+    assert.deepEqual(splitCommands("ls <# it's #>; rm -rf x", "powershell"), ["ls", "rm -rf x"]);
+    assert.deepEqual(splitCommands("ls <# c #> -la", "powershell"), ["ls   -la"]);
+    assert.deepEqual(splitCommands("ls # it's\nrm x", "powershell"), ["ls", "rm x"]);
+  });
+  // Regression: a script block runs code, also as a delay-bind argument of an allowed cmdlet.
+  it("powershell: script blocks are segments of their own; ${var} is not one", () => {
+    assert.deepEqual(splitCommands("Get-ChildItem | Get-Content -Path { Move-Item $_ x -PassThru }", "powershell"), [
+      "Get-ChildItem",
+      "Get-Content -Path",
+      "Move-Item $_ x -PassThru",
+    ]);
+    assert.deepEqual(splitCommands("ForEach-Object { Remove-Item $_ }", "powershell"), ["ForEach-Object", "Remove-Item $_"]);
+    assert.deepEqual(splitCommands("echo ${env:PATH}", "powershell"), ["echo ${env:PATH}"]);
+    assert.deepEqual(splitCommands("echo {a,b}"), ["echo {a,b}"]); // posix brace expansion untouched
+  });
+  it("`>&` and `&>` are redirections, not background separators", () => {
+    assert.deepEqual(splitCommands("npm test 2>&1 | grep x"), ["npm test 2>&1", "grep x"]);
+    assert.deepEqual(splitCommands("ls >&2"), ["ls >&2"]);
+    assert.deepEqual(splitCommands("ls &>/dev/null"), ["ls &>/dev/null"]);
+    assert.deepEqual(splitCommands("ls 2>&1 && rm x"), ["ls 2>&1", "rm x"]); // `&&` still splits
+    assert.deepEqual(splitCommands("ls >&2& rm x"), ["ls >&2", "rm x"]); // a real `&` after it too
+    assert.deepEqual(splitCommands("ls \\>& rm x"), ["ls \\>", "rm x"]); // escaped `>` is no redirection
+    assert.deepEqual(splitCommands("ls & rm x"), ["ls", "rm x"]);
   });
   it("maps tool names to dialects", () => {
     assert.equal(shellKindOf("powershell"), "powershell");
@@ -177,6 +206,24 @@ describe("evaluate: compound commands (one resource per sub-command)", () => {
   });
 });
 
+describe("evaluate: uncovered (what made the call ask)", () => {
+  const lists = { allow: ["shell:git status *", "shell:ls *", "edit:src/*"], deny: [] };
+  it("lists only the sub-commands without an allow rule", () => {
+    const verdict = evaluate("bash", splitCommands("git status && npm publish && ls -la && make"), lists);
+    assert.deepEqual(verdict.uncovered, ["npm publish", "make"]);
+  });
+  it("lists the redirecting sub-command even though a rule covers it", () => {
+    assert.deepEqual(evaluate("bash", splitCommands("git status && ls > out.txt"), lists).uncovered, ["ls > out.txt"]);
+    assert.deepEqual(evaluate("bash", splitCommands("ls <<EOF\nx\nEOF"), lists).uncovered?.length, 1);
+  });
+  it("forceAsk reports every resource", () => {
+    assert.deepEqual(evaluate("write", ["/etc/x"], lists, { forceAsk: true }).uncovered, ["/etc/x"]);
+  });
+  it("is absent when nothing asks", () => {
+    assert.equal(evaluate("bash", ["git status"], lists).uncovered, undefined);
+  });
+});
+
 describe("evaluate: shell redirections always ask", () => {
   const lists = { allow: ["shell:echo *", "shell:cat *", "shell:npm *"], deny: ["shell:rm -rf *"] };
   it("asks for every redirection form even on allowlisted commands", () => {
@@ -199,6 +246,127 @@ describe("evaluate: shell redirections always ask", () => {
   it("cannot be allowlisted away, but the denylist still wins", () => {
     assert.equal(evaluate("bash", ["echo x > file"], { allow: ["shell:*"], deny: [] }).decision, "ask");
     assert.equal(evaluate("bash", ["rm -rf /x > log"], lists).decision, "deny");
+  });
+});
+
+describe("evaluate: harmless redirections do not ask", () => {
+  const lists = { allow: ["shell:git status *", "shell:npm run check *", "shell:echo"], deny: ["shell:rm *"] };
+  const decide = (command: string, tool = "bash") =>
+    evaluate(tool, splitCommands(command, shellKindOf(tool)), lists).decision;
+
+  it("fd duplication and /dev/null are judged as the bare command", () => {
+    for (const command of [
+      "git status 2>&1",
+      "git status >&2",
+      "git status >&-",
+      "git status 2>/dev/null",
+      "git status > /dev/null 2>&1",
+      "git status &>/dev/null",
+      "git status >>/dev/null",
+      "npm run check 2>&1 | git status",
+    ]) {
+      assert.equal(decide(command), "allow", command);
+    }
+  });
+  it("the stripped command is what rules match, so an exact rule still hits", () => {
+    assert.equal(decide("echo 2>&1"), "allow"); // rule "shell:echo" has no wildcard
+    assert.equal(decide("rm -rf x 2>&1"), "deny");
+    assert.equal(decide("rm -rf x >/dev/null"), "deny");
+  });
+  // Regression: in `tmp2>/dev/null` the `2` is part of the file name, not a file descriptor.
+  it("a digit glued to a word stays with the word", () => {
+    const exact = { allow: ["shell:rm -rf tmp", "shell:git add file"], deny: [] };
+    assert.equal(evaluate("bash", ["rm -rf tmp2>/dev/null"], exact).decision, "ask");
+    assert.equal(evaluate("bash", ["git add file2>&1"], exact).decision, "ask");
+    assert.equal(evaluate("bash", ["rm -rf tmp 2>/dev/null"], exact).decision, "allow");
+    assert.equal(stripHarmlessRedirections("rm -rf tmp2>/dev/null", "posix"), "rm -rf tmp2");
+    assert.equal(stripHarmlessRedirections("git add file2>&1", "posix"), "git add file2");
+    assert.equal(stripHarmlessRedirections("Remove-Item tmp2>$null", "powershell"), "Remove-Item tmp2");
+  });
+  it("anything that can reach a file still asks", () => {
+    for (const command of [
+      "git status > out.txt",
+      "git status 2>&1>out.txt",
+      "git status >/dev/null>out.txt",
+      "git status >/dev/null.txt",
+      "git status >/dev/nullx",
+      "git status >/dev/null/../../tmp/x",
+      "git status 2>&1file",
+      "git status >&file",
+      "git status >& file",
+      "git status >&2 >out.txt",
+      "git status >(tee out.txt)",
+    ]) {
+      assert.equal(decide(command), "ask", command);
+    }
+  });
+  it("a command chained after a harmless redirection is still checked on its own", () => {
+    assert.equal(decide("git status 2>&1 && cat x"), "ask"); // `cat` is not allowlisted here
+    assert.equal(decide("git status >/dev/null& rm x"), "deny");
+  });
+  it("powershell: 2>&1 and $null", () => {
+    for (const command of ["git status 2>&1", "git status *>$null", "git status 2>$null", "git status > $null"]) {
+      assert.equal(decide(command, "powershell"), "allow", command);
+    }
+    for (const command of ["git status >$nullx", "git status 2>$null>out.txt", "git status > out.txt"]) {
+      assert.equal(decide(command, "powershell"), "ask", command);
+    }
+  });
+  it("helpers", () => {
+    assert.equal(stripHarmlessRedirections("ls -la 2>&1", "posix"), "ls -la");
+    assert.equal(stripHarmlessRedirections("ls 2>/dev/null -la", "posix"), "ls -la");
+    assert.equal(hasRedirection("ls 2>&1", "posix"), false);
+    assert.equal(hasRedirection("ls > f", "posix"), true);
+    assert.equal(hasRedirection("ls 2>&1 > f", "posix"), true);
+  });
+});
+
+describe("evaluate: compound-command keywords do not hide the command", () => {
+  const deny: { allow: string[]; deny: string[] } = { allow: [], deny: ["shell:rm *"] };
+  const decide = (command: string, lists = deny) => evaluate("bash", splitCommands(command), lists).decision;
+
+  // Regression: `do rm -rf x` is the segment text, so a deny on `rm *` used to miss it.
+  it("deny rules see the command behind do/then/else/while/{/!/time", () => {
+    for (const command of [
+      "for i in 1 2; do rm -rf x; done",
+      "if true; then rm x; fi",
+      "if false; then :; else rm x; fi",
+      "while rm x; do :; done",
+      "until rm x; do :; done",
+      "{ rm x; }",
+      "! rm x",
+      "time rm x",
+      "if a; then b; elif rm x; then c; fi",
+    ]) {
+      assert.equal(decide(command), "deny", command);
+    }
+  });
+  it("allow rules cannot be satisfied by the keyword alone (`do *` is not a free pass)", () => {
+    const lists = { allow: ["shell:for *", "shell:do *", "shell:done *", "shell:then *"], deny: [] };
+    assert.equal(decide("for i in 1; do rm -rf /; done", lists), "ask");
+    assert.equal(decide("if true; then rm x; fi", lists), "ask");
+  });
+  it("a loop over allowlisted commands runs without asking", () => {
+    const lists = { allow: ["shell:cat *", "shell:ls *", "shell:test *"], deny: [] };
+    assert.equal(decide("for f in a b; do cat $f; done", lists), "allow");
+    assert.equal(decide("for f in $(ls); do cat $f; done", lists), "allow");
+    assert.equal(decide("if test -f x; then cat x; else ls; fi", lists), "allow");
+    assert.equal(decide("for f in a b; do cat $f; rm $f; done", lists), "ask");
+  });
+  it("a loop header cannot smuggle a command: substitutions are split out, redirections ask", () => {
+    const lists = { allow: ["shell:cat *"], deny: [] };
+    assert.equal(decide("for f in $(rm x); do cat $f; done", lists), "ask");
+    assert.equal(decide("for f in a > out; do cat $f; done", lists), "ask");
+    assert.equal(decide("for i in 1; do cat x; done > out", lists), "ask");
+  });
+  it("normalizeShellSegment", () => {
+    assert.equal(normalizeShellSegment("do rm x", "posix"), "rm x");
+    assert.equal(normalizeShellSegment("then ! time rm x 2>&1", "posix"), "rm x");
+    assert.equal(normalizeShellSegment("done", "posix"), "");
+    assert.equal(normalizeShellSegment("for f in a b", "posix"), "");
+    assert.equal(normalizeShellSegment("done > out", "posix"), "done > out");
+    assert.equal(normalizeShellSegment("doctor x", "posix"), "doctor x"); // needs whitespace after the keyword
+    assert.equal(normalizeShellSegment("do rm x", "powershell"), "do rm x"); // posix reserved words only
   });
 });
 
@@ -272,11 +440,6 @@ describe("evaluate: mcp per-server and per-tool", () => {
     const lists = { allow: ["mcp:docs-*"], deny: [] };
     assert.equal(evaluate("mcp__docs_mcp_server__fetch_url", [], lists).decision, "allow");
     assert.equal(evaluate("mcp__postgres_mcp__query", [], lists).decision, "ask");
-  });
-  it("normalizes dashes like Pi namespaces do", () => {
-    assert.equal(mcpServerOf("mcp__my_server__ping"), "my_server");
-    assert.equal(mcpServerOf("mcp__my-server__ping"), "my_server");
-    assert.equal(mcpServerOf("read"), null);
   });
   it("mcpPartsOf extracts server and tool segments", () => {
     assert.deepEqual(mcpPartsOf("mcp__my_server__ping"), { server: "my_server", tool: "ping" });

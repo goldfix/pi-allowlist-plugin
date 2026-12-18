@@ -17,6 +17,7 @@ import {
   resolveConfig,
   saveProjectRules,
 } from "../extensions/allowlist-gate/config.ts";
+import { evaluate, shellKindOf, splitCommands } from "../extensions/allowlist-gate/policy.ts";
 
 describe("resolveConfig", () => {
   it("applies minimal defaults", () => {
@@ -29,6 +30,24 @@ describe("resolveConfig", () => {
     assert.ok(config.allow.includes("mcp:docs-mcp-server"));
     assert.deepEqual(config.deny, []);
   });
+  it("defaults cover read-only git, text inspection and PowerShell basics, but not their dangerous flags", () => {
+    const decide = (command: string, tool = "bash") =>
+      evaluate(tool, splitCommands(command, shellKindOf(tool)), { allow: DEFAULT_ALLOW, deny: [] }).decision;
+    for (const command of [
+      "git show HEAD~1", "git blame f", "git ls-files", "git rev-parse HEAD", "git branch --show-current", "git remote -v",
+      "head -5 f", "cut -d, -f1 f", "diff a b", "jq . f.json", "date", "date +%F", "cd src && ls",
+      "[ -f a ] && cat a", "for f in a b; do cat $f; done",
+    ]) {
+      assert.equal(decide(command), "allow", command);
+    }
+    assert.equal(decide("Get-ChildItem -Recurse | Select-String foo", "powershell"), "allow");
+    for (const command of [
+      "date -s 2020-01-01", "git branch -D x", "git remote add o u", "sort -o f f", "sed -i s/a/b/ f",
+      "sed -n 'w out' f", "for f in a; do rm $f; done", "cd src && rm x",
+    ]) {
+      assert.equal(decide(command), "ask", command);
+    }
+  });
   it("defaults never auto-allow commands that can write or run other programs", () => {
     // `find -exec/-delete`; Pi's own read-only `find` tool needs no shell rule.
     assert.ok(!DEFAULT_ALLOW.some((rule) => /^shell:(find|xargs|sudo|env|bash|sh|eval)\b/.test(rule)));
@@ -40,9 +59,9 @@ describe("resolveConfig", () => {
     assert.deepEqual(config.deny, ["shell:rm -rf *"]);
     assert.equal(config.enabled, false);
   });
-  it("accepts comma/newline separated string lists", () => {
-    const config = resolveConfig({ allow: "shell:a *,shell:b *\nshell:c *" });
-    assert.deepEqual(config.allow, ["shell:a *", "shell:b *", "shell:c *"]);
+  it("accepts a string with one rule per line, never splitting on commas", () => {
+    const config = resolveConfig({ allow: "shell:a *\r\nshell:cut -d, -f1 *\n\n  shell:c *  " });
+    assert.deepEqual(config.allow, ["shell:a *", "shell:cut -d, -f1 *", "shell:c *"]);
   });
   it("explicit empty allow disables defaults", () => {
     assert.deepEqual(resolveConfig({ allow: [] }).allow, []);
@@ -227,11 +246,26 @@ describe("ensureGlobalConfigFile", () => {
     assert.deepEqual(seeded.allow, DEFAULT_ALLOW);
     assert.deepEqual(seeded.deny, []);
   });
-  it("never overwrites an existing file", () => {
+  it("leaves any existing file alone, however odd, however many times (upgrades, restarts)", () => {
     mkdirSync(join(agentDir, "extensions"), { recursive: true });
-    writeFileSync(target(), JSON.stringify({ allow: ["shell:custom *"] }));
-    assert.equal(ensureGlobalConfigFile(agentDir), undefined);
-    assert.equal(readFileSync(target(), "utf-8"), JSON.stringify({ allow: ["shell:custom *"] }));
+    // Old defaults, an explicit empty allowlist, an empty file and a broken one: all user-owned.
+    for (const content of [
+      JSON.stringify({ allow: ["shell:find *", "shell:ls *"], deny: ["shell:rm *"] }),
+      '{ "allow": [] }',
+      "",
+      "{ not json",
+    ]) {
+      writeFileSync(target(), content);
+      for (let i = 0; i < 3; i++) assert.equal(ensureGlobalConfigFile(agentDir), undefined);
+      assert.equal(readFileSync(target(), "utf-8"), content);
+    }
+  });
+  it("seeds a missing file once; later calls keep the user's edits", () => {
+    ensureGlobalConfigFile(agentDir);
+    const edited = readFileSync(target(), "utf-8").replace('"shell:ls *"', '"shell:mine *"');
+    writeFileSync(target(), edited);
+    ensureGlobalConfigFile(agentDir);
+    assert.equal(readFileSync(target(), "utf-8"), edited);
   });
 });
 

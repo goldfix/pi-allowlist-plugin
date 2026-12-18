@@ -16,8 +16,9 @@
  * }
  * ```
  *
- * Defaults are intentionally minimal: a few read-only shell commands pass,
- * everything else gated asks. An explicit `"allow": []` disables the defaults.
+ * Defaults ({@link DEFAULT_ALLOW}) only cover commands that can neither write
+ * nor run another program; everything else gated asks. An explicit
+ * `"allow": []` disables them.
  *
  * Fail-safe: an unreadable/invalid file never widens access. It is treated as
  * `{ "allow": [] }` (nothing is auto-allowed, everything gated asks) and a
@@ -54,27 +55,63 @@ export interface LoadedFile {
  * (`-exec`, `-delete`); Pi's own read-only `find` tool covers file discovery.
  */
 export const DEFAULT_ALLOW: string[] = [
+  // Git, read-only (`--output=<file>` on diff/log/show is a known residual gap).
   "shell:git status *",
   "shell:git diff *",
   "shell:git log *",
+  "shell:git show *",
+  "shell:git blame *",
+  "shell:git ls-files *",
+  "shell:git rev-parse *",
+  "shell:git branch --show-current",
+  "shell:git remote -v",
+  // Inspect files and text.
   "shell:ls *",
   "shell:cat *",
-  "shell:pwd *",
-  "shell:echo *",
+  "shell:head *",
+  "shell:tail *",
   "shell:wc *",
   "shell:grep *",
-  "shell:tail *",
-  "mcp:docs-mcp-server",
   "shell:rg -n *",
-  "shell:head -n *",
+  "shell:cut *",
+  "shell:od *",
+  "shell:file *",
+  "shell:stat *",
+  "shell:diff *",
+  "shell:jq *",
+  "shell:realpath *",
+  "shell:basename *",
+  "shell:dirname *",
+  "shell:which *",
+  // Shell basics. `cd` changes nothing on disk; every other segment is still checked.
+  "shell:cd *",
+  "shell:pwd *",
+  "shell:echo *",
+  "shell:date",
+  "shell:date +*",
+  "shell:test *",
+  "shell:[ *",
+  "shell:[[ *",
+  // PowerShell equivalents.
+  "shell:Get-ChildItem *",
+  "shell:Get-Content *",
+  "shell:Select-String *",
+  "shell:Get-Location",
+  "shell:Test-Path *",
+  // MCP / Pi.
+  "mcp:docs-mcp-server",
   "shell:pi mcp list"
 ];
 
+/**
+ * A rule list: a JSON array, or a string with one rule per line. Never split on
+ * commas, which are legitimate inside rules (`shell:cut -d, -f1 *`).
+ */
 function toStringList(value: unknown): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (Array.isArray(value)) return value.map((v) => String(v).trim()).filter(Boolean);
   return String(value)
-    .split(/[\n,]+/)
+    .split(/\r?\n/)
     .map((v) => v.trim())
     .filter(Boolean);
 }

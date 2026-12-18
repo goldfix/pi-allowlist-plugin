@@ -28,10 +28,14 @@
  * - read-only tools (SAFE_PASSTHROUGH) are never touched.
  * - everything else gated asks.
  *
+ * Shell sub-commands are first reduced to the command that actually runs (see
+ * {@link normalizeShellSegment}): harmless redirections (`2>&1`, `>/dev/null`)
+ * and leading reserved words (`do`, `then`, …) are dropped.
+ *
  * Exceptions (always ask, only the denylist can hard-block them):
- * - shell commands containing a redirection (`>`, `>>`, `2>`, `&>`, …): they
- *   can write files, so they always ask whatever the allowlist says. The check
- *   is deliberately coarse — a `>` inside quotes also asks.
+ * - shell commands still containing a redirection (`>`, `>>`, `2>`, `&>`, …):
+ *   they can write files, so they always ask whatever the allowlist says. The
+ *   check is deliberately coarse — a `>` inside quotes also asks.
  * - shell commands containing a heredoc (`<<`) or, in PowerShell, a here-string
  *   (`@'` / `@"`): the body is inert text the splitter cannot delimit, so a
  *   quote inside it could hide the commands that follow from the allowlist.
@@ -47,6 +51,13 @@ export interface RuleLists {
 
 export interface Evaluation {
   decision: Decision;
+  /**
+   * With `ask`: the (normalized) resources that made the call ask — not covered
+   * by any allow rule, or carrying a redirection/heredoc, or all of them when
+   * `forceAsk` applies. Lets the dialog point at `npm publish` inside
+   * `git status && npm publish`, and "Allow & save" skip what is already allowed.
+   */
+  uncovered?: string[];
 }
 
 export interface EvaluateOptions {
@@ -96,6 +107,62 @@ const MCP_SEPARATOR = "__";
 const REDIRECTION = ">";
 
 /**
+ * Redirections that cannot write a file: fd duplication/closing (`2>&1`, `>&2`,
+ * `>&-`) and discarding output (`>/dev/null`, `2>/dev/null`, `&>/dev/null`;
+ * PowerShell `*>$null`, `2>$null`). Each must be a whole word: `>/dev/null.x`,
+ * `2>&1file` or `>/dev/null>f` are not matched and keep asking. A file
+ * descriptor number counts only as a word of its own (`(?<!\S)`): in
+ * `rm tmp2>/dev/null` the `2` belongs to the file name `tmp2`, which must stay.
+ */
+const HARMLESS_REDIRECTION: Record<ShellKind, RegExp> = {
+  posix: /\s*(?:&|(?<!\S)\d+)?>>?\s*\/dev\/null(?=\s|$)|\s*(?:(?<!\S)\d+)?>&(?:\d+|-)(?=\s|$)/g,
+  powershell: /\s*(?:(?<!\S)[*\d])?>>?\s*\$null(?=\s|$)|\s*(?:(?<!\S)[*\d])?>&\d+(?=\s|$)/gi,
+};
+
+/**
+ * Drop the harmless redirections (see {@link HARMLESS_REDIRECTION}) from a shell
+ * command, so `git status 2>&1` is judged as `git status`.
+ */
+export function stripHarmlessRedirections(text: string, shell: ShellKind): string {
+  return text.replace(HARMLESS_REDIRECTION[shell], "").trim();
+}
+
+/** Reserved words that introduce a command: `do rm x` runs `rm x`, `time rm x` too (posix). */
+const KEYWORD_PREFIX = /^(?:(?:do|then|else|elif|if|while|until|time|!|\{)\s+)+/;
+/** Compound-command punctuation that runs nothing by itself. */
+const NEUTRAL_WORD = /^(?:do|then|else|done|fi|esac|\{|\}|;;)$/;
+/** `for NAME [in WORDS]` header: the words are data (substitutions inside were split out on their own). */
+const LOOP_HEADER = /^(?:for|select)\s+\w+(?:\s+in(?:\s[^]*)?)?$/;
+
+/**
+ * Reduce one shell segment to the command that actually runs, or `""` when it runs
+ * nothing: harmless redirections go (`git status 2>&1` → `git status`), and so do
+ * the posix reserved words in front of a command (`do rm x` → `rm x`), so rules
+ * — deny ones above all — see the real command. `done`, `fi`, `}` and loop headers
+ * are neutral. Anything unexpected is left untouched and then simply does not match.
+ */
+export function normalizeShellSegment(text: string, shell: ShellKind): string {
+  let out = stripHarmlessRedirections(text, shell);
+  if (shell !== "posix") return out;
+  out = out.replace(KEYWORD_PREFIX, "").trim();
+  if (NEUTRAL_WORD.test(out) || (LOOP_HEADER.test(out) && !/[<>]/.test(out))) return "";
+  return out;
+}
+
+/**
+ * {@link normalizeShellSegment} over a whole command, dropping the segments that
+ * run nothing. Idempotent, so already-normalized resources can go through again.
+ */
+export function shellResources(segments: string[], shell: ShellKind): string[] {
+  return segments.map((r) => normalizeShellSegment(r, shell)).filter(Boolean);
+}
+
+/** Whether a shell command still redirects somewhere after dropping the harmless forms. */
+export function hasRedirection(text: string, shell: ShellKind): boolean {
+  return stripHarmlessRedirections(text, shell).includes(REDIRECTION);
+}
+
+/**
  * Whether a shell command embeds a multi-line literal (posix heredoc `<<`,
  * PowerShell here-string `@'` / `@"`). The coarse test is deliberate, like the
  * redirection one: quoted occurrences ask too.
@@ -109,14 +176,6 @@ export function shellKindOf(toolName: string): ShellKind {
   return toolName === "powershell" ? "powershell" : "posix";
 }
 
-/**
- * Normalize an MCP server name for comparison, keeping `*`/`?` wildcards
- * intact so server patterns can use them. Every other character that is not a
- * letter, digit or `_` (dashes included) becomes `_`, as in Pi tool names.
- */
-export function namespaceServer(server: string): string {
-  return String(server ?? "").replace(/[^A-Za-z0-9_*?]/g, "_");
-}
 
 export function parseRule(raw: string): ParsedRule | null {
   const text = String(raw ?? "").trim();
@@ -129,18 +188,15 @@ export function parseRule(raw: string): ParsedRule | null {
   return { scope, pattern };
 }
 
+/** Scopes whose prefix {@link normalizeCustomRule} adds when the user leaves it out. */
+const PREFIXED_SCOPES: ReadonlySet<string> = new Set(["shell", "edit", "mcp"]);
+
 /** Ensures user-entered rules carry their expected scope prefix. */
 export function normalizeCustomRule(entered: string, defaultScope: string): string {
   const trimmed = String(entered ?? "").trim();
   if (!trimmed) return "";
-  if (defaultScope === "shell" && !trimmed.startsWith("shell:")) {
-    return `shell:${trimmed}`;
-  }
-  if (defaultScope === "edit" && !trimmed.startsWith("edit:")) {
-    return `edit:${trimmed}`;
-  }
-  if (defaultScope === "mcp" && !trimmed.startsWith("mcp:")) {
-    return `mcp:${trimmed}`;
+  if (PREFIXED_SCOPES.has(defaultScope) && !trimmed.startsWith(`${defaultScope}:`)) {
+    return `${defaultScope}:${trimmed}`;
   }
   return trimmed;
 }
@@ -169,11 +225,16 @@ export function wildcardMatch(input: string, pattern: string): boolean {
  * them — and every inner command becomes a segment of its own, while the
  * enclosing segment keeps the raw substitution text. Single/double quotes and
  * the dialect's escape character (`\` in posix, backtick in PowerShell) are
- * respected so quoted separators do not split. Comments (`#` at the start of a
- * word, PowerShell `<# … #>`) and posix `$'…'` strings are consumed verbatim:
- * a quote inside them must not open a phantom string that swallows the commands
- * following it. Heredocs are not parsed at all; they make the call ask instead
- * (see {@link hasHeredoc}).
+ * respected so quoted separators do not split. In PowerShell, script blocks
+ * (`{ … }`) split too: their code runs, also as delay-bind arguments of an
+ * allowlisted cmdlet (`Get-Content -Path { Move-Item … }`).
+ *
+ * Comments (`#` at the start of a word, PowerShell `<# … #>`) are inert and
+ * dropped from the segments, so a comment-only line runs nothing and asks
+ * nothing. Like posix `$'…'` strings (kept verbatim), they must be consumed
+ * whole: a quote inside them must not open a phantom string that swallows the
+ * commands following it. Heredocs are not parsed at all; they make the call ask
+ * instead (see {@link hasHeredoc}).
  *
  * The parser is deliberately conservative: when in doubt it splits more, so
  * the result can only make a command harder to allow, never easier.
@@ -196,6 +257,8 @@ function scan(text: string, start: number, closer: ")" | "`" | null, shell: Shel
   let i = start;
   /** True at the start of a word: only there does `#` begin a comment. */
   let wordStart = true;
+  /** True right after an unquoted `>`: a following `&` is `>&` (fd redirect), not a separator. */
+  let afterGt = false;
 
   const flush = (): void => {
     const segment = current.trim();
@@ -219,7 +282,9 @@ function scan(text: string, start: number, closer: ")" | "`" | null, shell: Shel
       return i + 1;
     }
     const wasWordStart = wordStart;
+    const wasAfterGt = afterGt;
     wordStart = false;
+    afterGt = false;
     if (ch === escape && i + 1 < text.length) {
       current += ch + next;
       i += 2;
@@ -228,17 +293,25 @@ function scan(text: string, start: number, closer: ")" | "`" | null, shell: Shel
     } else if (ch === "`" && backtickSubstitution) {
       i = substitute(i, i + 1, "`");
     } else if (ch === "#" && wasWordStart) {
-      // Line comment: inert up to the end of the line (the newline still splits).
+      // Line comment: dropped up to the end of the line (the newline still splits).
       const eol = text.indexOf("\n", i);
-      const end = eol === -1 ? text.length : eol;
-      current += text.slice(i, end);
-      i = end;
+      i = eol === -1 ? text.length : eol;
     } else if (shell === "powershell" && ch === "<" && next === "#") {
-      // Block comment `<# … #>`; unterminated runs to the end of the input.
+      // Block comment `<# … #>`, dropped; unterminated runs to the end of the input.
       const close = text.indexOf("#>", i + 2);
-      const end = close === -1 ? text.length : close + 2;
+      current += " ";
+      wordStart = true;
+      i = close === -1 ? text.length : close + 2;
+    } else if (shell === "powershell" && ch === "$" && next === "{") {
+      // `${name}` is a variable, not a script block: keep it verbatim.
+      const close = text.indexOf("}", i + 2);
+      const end = close === -1 ? text.length : close + 1;
       current += text.slice(i, end);
       i = end;
+    } else if (shell === "powershell" && (ch === "{" || ch === "}")) {
+      flush();
+      wordStart = true;
+      i++;
     } else if (shell === "posix" && ch === "$" && next === "'") {
       // ANSI-C string: unlike plain single quotes, `\'` does not end it.
       let j = i + 2;
@@ -268,6 +341,10 @@ function scan(text: string, start: number, closer: ")" | "`" | null, shell: Shel
         }
       }
       if (i < text.length) current += text[i++]; // closing quote
+    } else if (ch === "&" && next !== "&" && (wasAfterGt || (shell === "posix" && next === ">"))) {
+      // `2>&1` / `>&2` / `&>file`: a redirection, not a background separator.
+      current += ch;
+      i++;
     } else if (ch === "&" || ch === "|") {
       flush();
       wordStart = true;
@@ -279,6 +356,7 @@ function scan(text: string, start: number, closer: ")" | "`" | null, shell: Shel
     } else {
       current += ch;
       wordStart = ch === " " || ch === "\t";
+      afterGt = ch === ">";
       i++;
     }
   }
@@ -293,13 +371,14 @@ export interface McpToolParts {
 }
 
 /**
- * Normalize an MCP tool pattern the way Pi sanitizes tool names: every
- * character other than letters, digits and `_` becomes `_` (so a server tool
- * called `delete.all` is exposed as `delete_all`). `*`/`?` wildcards are kept,
- * which lets rules use the tool's real name as the MCP server documents it.
+ * Normalize an MCP server or tool name (or pattern) the way Pi sanitizes tool
+ * names: every character other than letters, digits and `_` becomes `_` (the
+ * server `docs-mcp` is exposed as `docs_mcp`, the tool `delete.all` as
+ * `delete_all`). `*`/`?` wildcards are kept, so rules can use the names as the
+ * MCP server documents them.
  */
-export function namespaceTool(tool: string): string {
-  return String(tool ?? "").replace(/[^A-Za-z0-9_*?]/g, "_");
+export function sanitizeMcpName(name: string): string {
+  return String(name ?? "").replace(/[^A-Za-z0-9_*?]/g, "_");
 }
 
 /** Extract MCP server and tool segments from a Pi MCP tool name, or null when not one. */
@@ -311,15 +390,7 @@ export function mcpPartsOf(toolName: string): McpToolParts | null {
   const server = rest.slice(0, sep).trim();
   const tool = rest.slice(sep + MCP_SEPARATOR.length).trim();
   if (!server || !tool) return null;
-  return {
-    server: namespaceServer(server),
-    tool,
-  };
-}
-
-/** Extract the server segment from a Pi MCP tool name, or null when not one. */
-export function mcpServerOf(toolName: string): string | null {
-  return mcpPartsOf(toolName)?.server ?? null;
+  return { server: sanitizeMcpName(server), tool };
 }
 
 type Applicability = "whole" | "resource";
@@ -342,12 +413,8 @@ function applicability(rule: ParsedRule, toolName: string): Applicability | null
       toolPattern = rule.pattern.slice(colonIdx + 1).trim() || "*";
     }
 
-    const serverMatch = wildcardMatch(parts.server, namespaceServer(serverPattern));
-    if (!serverMatch) return null;
-
-    const toolMatch = wildcardMatch(parts.tool, namespaceTool(toolPattern));
-    if (!toolMatch) return null;
-
+    if (!wildcardMatch(parts.server, sanitizeMcpName(serverPattern))) return null;
+    if (!wildcardMatch(parts.tool, sanitizeMcpName(toolPattern))) return null;
     return "whole";
   }
   if (rule.scope === "shell") {
@@ -385,22 +452,24 @@ export function evaluate(
 ): Evaluation {
   const allow = applicable(lists?.allow ?? [], toolName);
   const deny = applicable(lists?.deny ?? [], toolName);
-  const res = (resources ?? []).map(String);
+  const shell = shellKindOf(toolName);
+  let res = (resources ?? []).map(String);
+  // `git status 2>&1` is judged as `git status`, `do rm x` as `rm x` (see normalizeShellSegment).
+  if (SHELL_TOOLS.has(toolName)) res = shellResources(res, shell);
 
   const denied = deny.some((rule) => rule.kind === "whole" || res.some((r) => wildcardMatch(r, rule.pattern)));
   if (denied) return { decision: "deny" };
 
-  if (options.forceAsk) return { decision: "ask" };
+  if (options.forceAsk) return { decision: "ask", uncovered: res };
   if (SHELL_TOOLS.has(toolName)) {
-    const shell = shellKindOf(toolName);
-    if (res.some((r) => r.includes(REDIRECTION) || hasHeredoc(r, shell))) return { decision: "ask" };
+    const risky = res.filter((r) => hasRedirection(r, shell) || hasHeredoc(r, shell));
+    if (risky.length > 0) return { decision: "ask", uncovered: risky };
   }
 
-  const allowed =
-    allow.some((rule) => rule.kind === "whole") ||
-    (res.length > 0 && res.every((r) => allow.some((rule) => wildcardMatch(r, rule.pattern))));
-  if (allowed) return { decision: "allow" };
+  const wholeAllowed = allow.some((rule) => rule.kind === "whole");
+  const notAllowed = res.filter((r) => !allow.some((rule) => wildcardMatch(r, rule.pattern)));
+  if (wholeAllowed || (res.length > 0 && notAllowed.length === 0)) return { decision: "allow" };
 
   if (SAFE_PASSTHROUGH.has(toolName)) return { decision: "passthrough" };
-  return { decision: "ask" };
+  return { decision: "ask", uncovered: notAllowed };
 }

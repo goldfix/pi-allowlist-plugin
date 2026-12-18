@@ -24,68 +24,47 @@ Precedence: **deny wins over allow, allow wins over ask.** Dismissing the dialog
 
 ---
 
-## ⚡ Quick Start (TL;DR)
+## ⚡ Quick Start
 
-### 1. Install
+**1. Install**
 
 ```bash
-# Install globally in Pi
-pi install npm:pi-allowlist-plugin
-
-# Or try it in a single session without installing:
-pi -e npm:pi-allowlist-plugin
+pi install npm:pi-allowlist-plugin     # globally
+pi -e npm:pi-allowlist-plugin          # or try it for one session, without installing
 ```
 
-### 2. How it works in practice
+**2. Use it.** A set of safe read-only commands (`git status`, `ls`, `cat`, …) is allowed out of
+the box. For anything else the dialog opens; *"Allow & save rule (project)..."* opens an editor
+prefilled with the exact rule (e.g. `shell:npm run build`, `edit:src/app.ts`) and saves it to
+`<project>/.pi/allowlist-gate.json`, so you are never asked for it again. Run `/allowlist` to see
+the live status: effective rules, project trust, session approvals, warnings.
 
-- **Silent passthrough**: Safe read-only tools (`read`, `grep`, `find`, `ls`) and allowlisted commands (`git status`, `git diff`, `cat`, etc.) execute immediately without prompts.
-- **Interactive approval**: When the agent attempts an unlisted command (e.g. `npm run build`, editing files, or calling an external MCP tool), Pi pauses and opens an interactive dialog:
-  ```text
-  Allow once  ·  Allow for session  ·  Allow & save rule (project)...  ·  Deny
-  ```
-- **Allow & save**: Choosing *"Allow & save rule (project)..."* opens an editor prefilled with the exact rule (e.g. `shell:npm run build` or `edit:src/app.ts`), saving it directly to `<project>/.pi/allowlist-gate.json` for future runs.
-- **Hard deny**: Denylisted patterns (e.g. `shell:rm -rf *`, `shell:npm publish *`, `mcp:github:delete_*`) are blocked immediately without prompting the user.
-
-### 3. Key commands
-
-| Command | Where | What it does |
-|---|---|---|
-| `/allowlist` | Inside Pi | Shows live gate status, project trust, effective allow/deny rules, and session approvals |
-| `pi list` | Shell | Lists installed Pi packages |
-| `pi update --extensions` | Shell | Updates installed extensions |
-| `pi remove <source>` | Shell | Uninstalls the extension |
-
-### 4. Minimal configuration example
-
-Create `.pi/allowlist-gate.json` in your project root:
+**3. Tune it** — create `.pi/allowlist-gate.json` in your project:
 
 ```jsonc
 {
   "allow": [
+    "shell:git status *",
     "shell:npm test *",
-    "shell:npm run build *",
     "edit:src/*",
     "mcp:docs-mcp-server"
   ],
   "deny": [
     "shell:rm -rf *",
     "shell:npm publish *",
-    "edit:.env*"
+    "edit:.env*",
+    "mcp:github:delete_*"
   ]
 }
 ```
 
----
+> A project `allow` **replaces** the global one: repeat the defaults you still want
+> (see [Configuration](#configuration)).
 
-### 📖 Detailed documentation
-
-- 📦 [**Installation Guide**](#installation) — npm, GitHub, local checkout, manual copy, and package management
-- 📜 [**Rule Syntax**](#rule-syntax) — Syntax specification, wildcards, shell command splitting, redirections (`>`), file edits, and [MCP servers & tools](#mcp-servers-and-tools)
-- ⚙️ [**Configuration**](#configuration) — Global (`~/.pi/agent/extensions/`) vs project configuration, defaults, and fail-safe loading
-- 💾 [**Session Approvals & Rule Saving**](#allow-for-session) — In-memory approvals and interactive rule editing
-- 🔍 [**Inspection Command (`/allowlist`)**](#inspection-command-allowlist) — Live diagnostics and diagnostic report fields
-- ⚠️ [**Known Limitations**](#known-limitations) — Static analysis boundaries, wrappers (`sudo`, `bash -c`), and symlinks
-- 🛠️ [**Development & Contributing**](#development) — Running tests, architecture, and extension points
+More: [Installation](#installation) · [Rule syntax](#rule-syntax) ·
+[MCP servers and tools](#mcp-servers-and-tools) · [Configuration](#configuration) ·
+[Managing rules](#managing-rules) · [Rule saving](#allow--save-rule-project) · [`/allowlist`](#inspection-command-allowlist) ·
+[Known limitations](#known-limitations) · [Development](#development)
 
 ---
 
@@ -97,286 +76,297 @@ Create `.pi/allowlist-gate.json` in your project root:
 ## Installation
 
 Pi installs this repository as a **Pi package** — no build step, the `.ts` sources load
-directly. Pick one source. Pi packages run with your permissions, so review the source of
-anything you install.
-
-### From npm
+directly. Pick one source. Pi packages run with your permissions, so review what you install.
 
 ```bash
+# npm (pin with @<version>)
 pi install npm:pi-allowlist-plugin              # personal (~/.pi/agent/settings.json)
 pi install -l npm:pi-allowlist-plugin           # project-only (.pi/settings.json)
-```
 
-Pin a version with `npm:pi-allowlist-plugin@<version>`.
-
-### From GitHub
-
-```bash
+# GitHub (a tag/commit stays pinned; `pi update` does not move the configured ref)
 pi install git:github.com/goldfix/pi-allowlist-plugin
 pi install git:github.com/goldfix/pi-allowlist-plugin@main
-```
 
-Tags and commits are pinned: later
-`pi update <source>` reconciles the checkout but does not move the configured ref.
-A plain URL (`https://github.com/goldfix/pi-allowlist-plugin`) works the same way.
-
-### From a local checkout
-
-```bash
+# Local checkout (loaded in place, no copy: update with `git pull`, then `/reload`)
 git clone https://github.com/goldfix/pi-allowlist-plugin.git
 pi install ./pi-allowlist-plugin
-```
 
-Local packages are loaded from the resolved path without copying, so the install
-follows your checkout (update with `git pull`, then `/reload` in Pi).
-
-### Try without installing
-
-```bash
+# Try without installing
 pi -e npm:pi-allowlist-plugin
 pi -e ./pi-allowlist-plugin
-pi -e /path/to/pi-allowlist-plugin/extensions/allowlist-gate
 ```
 
-### Manual copy (fallback)
+**Manual copy (fallback)** — then run `/reload` in Pi or restart it:
 
 ```bash
 cp -r /path/to/pi-allowlist-plugin/extensions/allowlist-gate ~/.pi/agent/extensions/allowlist-gate
 ```
-
-On Windows (PowerShell):
-
 ```powershell
 Copy-Item -Recurse pi-allowlist-plugin\extensions\allowlist-gate $env:USERPROFILE\.pi\agent\extensions\
 ```
 
-If you set `PI_CODING_AGENT_DIR`, use `<that dir>/extensions/` instead of `~/.pi/agent/extensions/`.
-After a manual copy run `/reload` inside Pi (or restart it).
+With `PI_CODING_AGENT_DIR` set, use `<that dir>/extensions/` instead of `~/.pi/agent/extensions/`.
 
-### Managing the install
+**Managing the install**
 
 ```bash
 pi list                  # show configured packages
-pi remove <source>      # remove a package and its settings entry
-pi update --extensions   # reconcile installed packages
-pi update <source>      # update one package
+pi update --extensions   # reconcile installed packages (or: pi update <source>)
+pi remove <source>       # remove a package and its settings entry
 ```
 
-Personal installs are written to `~/.pi/agent/settings.json`; `-l` / `--local` writes to
-`.pi/settings.json` of the current project. Project packages load only after
-[project trust](https://pi.dev/docs/security#understand-project-trust) is granted —
-review project package declarations before trusting a folder.
+`-l` / `--local` writes to the project's `.pi/settings.json`; project packages load only after
+[project trust](https://pi.dev/docs/security#understand-project-trust) is granted — review
+their declarations before trusting a folder.
 
-> Avoid loading the extension twice (for example a package *and* a manual copy in
-> `extensions/`): each copy would gate every call and ask twice.
+> Never load the extension twice (a package *and* a manual copy, or a global install *and*
+> `pi -e`): each copy gates every call and asks twice.
 
 ## Rule syntax
 
-Rules are strings of the form `scope:pattern`. Patterns use the wildcards `*` (anything) and
-`?` (one character). In `shell` rules a trailing ` *` also matches the bare command
-(`shell:git pull *` matches `git pull` and `git pull origin main`). On Windows matching is
-case-insensitive.
-
-> The trailing ` *` shorthand is **for commands only**: a path, a server or a tool name has no
-> arguments, so `edit:tmp *` matches a *name containing a space*, never the folder. Write
-> `edit:tmp/*` instead. Such rules are reported as warnings (see `/allowlist`).
+Rules are strings `scope:pattern`. Wildcards: `*` (anything, `/` included) and `?` (one
+character). A pattern must match the **whole** command or path: `shell:npm test` covers only
+`npm test`, `shell:npm test *` also `npm test -- -x`. A rule without `:` means the whole tool.
+Matching is case-insensitive on Windows.
 
 | Rule | Covers | Matched against |
 |---|---|---|
 | `shell:<pattern>` | `bash` **and** `powershell` | each sub-command of the command line |
 | `edit:<pattern>` | `edit` **and** `write` | the target file path |
-| `mcp:<server>` | every tool of one MCP server (`mcp__<server>__<tool>`) | the server name; wildcards allowed |
-| `mcp:<server>:<tool>` | specific tool or tool pattern on an MCP server | server and tool names; wildcards allowed |
-| `<tool>` or `<tool>:*` | a whole tool, by exact name (extension tools, …) | — |
+| `mcp:<server>` | every tool of one MCP server | the server name |
+| `mcp:<server>:<tool>` | one tool (or pattern) of a server | server and tool names |
+| `<tool>` or `<tool>:*` | a whole tool by exact name (extension tools, …) | — |
 
-A rule without `:` means the whole tool. Examples: `shell:git pull *`, `edit:docs/*`,
-`mcp:docs-*`, `write`.
+Examples: `shell:git pull *`, `edit:docs/*`, `mcp:docs-*`, `write`.
+
+In `shell` rules a trailing ` *` also matches the bare command (`shell:git pull *` covers `git pull`
+and `git pull origin main`). This shorthand is **for commands only**: `edit:tmp *` would match a
+name containing a space, never the folder — write `edit:tmp/*`. Such mistakes are reported as
+warnings (see [Configuration](#configuration)).
 
 ### Shell commands
 
 The command line is split into sub-commands at `&&`, `||`, `;`, `|`, `&`, newlines and
-parentheses. Commands inside `$(…)` and backticks are extracted too, including inside double
-quotes. Quotes, the shell's escape character and comments (`# …`, PowerShell `<# … #>`) are
-respected. Then:
+parentheses (in PowerShell also at script blocks `{ … }`, whose code runs). Commands inside
+`$(…)` and backticks (also within double quotes) are extracted too. Quotes and the escape
+character are respected; comments (`# …`, PowerShell `<# … #>`) are ignored, so a comment-only
+line needs no rule. Then:
 
 - **allow** requires **every** sub-command to match an allow rule
   (`git status && git push` is not covered by `shell:git status *`);
 - **deny** triggers when **any** sub-command matches a deny rule.
 
-**Redirections always ask.** Any `>` in a command (`>`, `>>`, `2>`, `&>`, …) can write a file,
-so it asks even if the command is allowlisted (`shell:echo *` passes `echo x` but `echo x > f`
-asks). The check is deliberately coarse: a `>` inside quotes or `2>&1` also asks. Only the
-denylist can hard-block such a command.
+Before matching, each sub-command is reduced to the command that actually runs:
 
-**Heredocs and here-strings always ask.** A posix heredoc (`<<`) or a PowerShell here-string
-(`@'` / `@"`) embeds free text the gate cannot reliably delimit, so — like a redirection — the
-call asks even if the command is allowlisted (`cat <<EOF …`). It cannot be allowlisted away and
-"Allow & save rule" is not offered for it; only the denylist can hard-block it.
+- **Harmless redirections are dropped**, so `git status 2>&1` is judged (and saved, and shown in
+  dialogs) as `git status`. Whole words only, and a file-descriptor number must stand alone
+  (in `rm tmp2>/dev/null` the `2` is part of the file name):
+
+  | Dialect | Ignored forms |
+  |---|---|
+  | posix | `2>&1`, `>&2`, `>&-`, `>/dev/null`, `2>/dev/null`, `>>/dev/null`, `&>/dev/null` |
+  | PowerShell | `2>&1`, `*>$null`, `2>$null`, `> $null` |
+
+- **Leading posix reserved words are dropped** (`do`, `then`, `else`, `elif`, `if`, `while`,
+  `until`, `time`, `!`, `{`), and `done`, `fi`, `}` and `for x in …` headers run nothing. So
+  `for f in a b; do cat $f; done` is judged as `cat $f`, and a deny on `rm *` still catches
+  `… ; do rm -rf x`. Don't write `shell:do *`-style rules: they no longer match anything.
+
+**Always ask, whatever the allowlist says** (only the denylist can hard-block these; "Allow & save
+rule" is not offered because a rule could not change the outcome):
+
+| Trigger | Why |
+|---|---|
+| Redirection to a file: any other `>` (`>`, `>>`, `2>`, `&>`, `>/dev/null.txt`, `2>&1>f`, …) | can write files; the check is coarse, a `>` inside quotes asks too |
+| Heredoc (`<<`) or PowerShell here-string (`@'` / `@"`) | the body is free text the gate cannot delimit; a quote in it could hide the next commands |
+| `edit`/`write` target outside the project | see below |
 
 ### File edits
 
 `edit:<pattern>` is matched against the path **relative to the project** (`/` separators),
-whatever spelling the model used (`./docs/a.md`, an absolute path inside the project, `@docs/a.md`
-all become `docs/a.md`). Note `*` also matches `/`, and patterns are anchored at the start:
-`edit:.env*` covers `.env` but not `sub/.env` — use `edit:*.env*` for that.
+whatever spelling the model used (`./docs/a.md`, an absolute path inside the project,
+`@docs/a.md` all become `docs/a.md`). Patterns are anchored at the start: `edit:.env*` covers
+`.env` but not `sub/.env` — use `edit:*.env*` for that. To cover a folder write `edit:tmp/*`
+(covers `tmp/a.ts` and `tmp/a/b.ts`).
 
-To cover a folder, separate it with a `/` and no space: `edit:tmp/*` (covers `tmp/a.ts` and
-`tmp/a/b.ts`), **not** `edit:tmp *`.
-
-**Targets outside the project always ask**, no matter the allowlist (`../x`, absolute paths,
-`~/…`). Only the denylist can hard-block them; write such patterns as absolute paths with
-forward slashes (`edit:C:/Users/me/.ssh/*`).
+**Targets outside the project always ask** (`../x`, absolute paths, `~/…`). Only the denylist can
+hard-block them; write such patterns as absolute paths with forward slashes
+(`edit:C:/Users/me/.ssh/*`).
 
 ### MCP servers and tools
 
-MCP rules can target a whole server or individual tools within a server:
-
-- **Whole server**: `mcp:<server>` (or `mcp:<server>:*`) covers every tool of that server.
-  Example: `mcp:docs-mcp-server`, `mcp:docs-*`.
-- **Specific tool**: `mcp:<server>:<tool>` covers a specific tool or pattern.
-  Example: `mcp:github:search_*` allows search tools while unlisted tools ask.
-- **Cross-server tool patterns**: `mcp:*:read_*` covers read tools across all MCP servers.
-- **Deny overrides**: you can allow an entire server and deny specific dangerous tools:
+- **Whole server**: `mcp:<server>` (or `mcp:<server>:*`), e.g. `mcp:docs-mcp-server`, `mcp:docs-*`.
+- **Specific tool**: `mcp:<server>:<tool>`, e.g. `mcp:github:search_*` (other tools still ask).
+- **Across servers**: `mcp:*:read_*`.
+- **Deny overrides**: allow a server and deny its dangerous tools:
   ```jsonc
   "allow": ["mcp:github"],
   "deny": ["mcp:github:delete_*", "mcp:github:drop_*"]
   ```
 
 Pi exposes MCP tools as `mcp__<server>__<tool>`, turning every character other than letters,
-digits and `_` into `_`. Rules apply the same normalization to both parts, so you can write the
-name the way the server documents it: `mcp:docs-mcp-server:fetch-url`, `mcp:srv:delete.all` and
-`mcp:docs_mcp_server:fetch_url` are equivalent to what Pi calls
-`mcp__docs_mcp_server__fetch_url`. Unlisted servers or tools ask. A bare `mcp` rule covers
+digits and `_` into `_`. Rules get the same normalization, so write names as the server
+documents them: `mcp:docs-mcp-server:fetch-url`, `mcp:srv:delete.all` and
+`mcp:docs_mcp_server:fetch_url` all work. Unlisted servers and tools ask. A bare `mcp` rule covers
 **every** MCP tool of every server — write it only on purpose.
 
 ### Other tools
 
-Any tool not covered above (extension tools, …) asks unless a whole-tool rule allows it.
-Pattern rules for such tools (`my-tool:foo*`) never match, because the gate derives no resources
-from their input. `codemode` and `tool_search` pass through: scripts run in a sandbox and every
-tool a script calls goes through the gate individually.
+Any other tool (extension tools, …) asks unless a whole-tool rule allows it; pattern rules for
+such tools (`my-tool:foo*`) never match, because the gate derives no resources from their input.
+`codemode` and `tool_search` pass through: scripts run in a sandbox and every tool they call goes
+through the gate individually.
 
 ## Configuration
 
-Two JSON files with the same shape, both optional. Project values override global ones **key by
-key, and lists replace wholesale** (a project `allow` must repeat everything you want).
-
-The global file is **created automatically with the built-in defaults the first time the
-gate runs**, so the user finds it ready to edit.
+Two optional JSON files with the same shape. Project values override global ones **key by key,
+and lists replace wholesale** (a project `allow` must repeat everything you want).
 
 | File | Scope |
 |---|---|
-| `<agent-dir>/extensions/allowlist-gate.json` (`~/.pi/agent/extensions/…`) | global (auto-created) |
+| `<agent-dir>/extensions/allowlist-gate.json` (`~/.pi/agent/extensions/…`) | global — **auto-created** with the defaults the first time the gate runs |
 | `<project>/.pi/allowlist-gate.json` | project — read **only if the project is trusted** |
 
-```jsonc
-{
-  "enabled": true,
-  "allow": [
-    "shell:git pull *",
-    "shell:git status *",
-    "shell:npm test *",
-    "edit:docs/*",
-    "mcp:docs-mcp-server"
-  ],
-  "deny": [
-    "shell:rm -rf *",
-    "shell:npm publish *",
-    "edit:.env*"
-  ]
-}
+| Key | Meaning |
+|---|---|
+| `enabled` | `false` switches the gate off (default `true`) |
+| `allow` | allow rules (array of strings); an explicit `[]` disables the defaults |
+| `deny` | deny rules (array of strings; default: none) |
+
+Files are re-read on every tool call: edits apply immediately, no `/reload`.
+
+### Managing rules
+
+- **See** what applies: `/allowlist` lists the effective rules, which files are read, and warnings.
+- **Add**: answer a dialog with *Allow & save rule (project)...*, or add strings to `allow` /
+  `deny` in the JSON yourself. Order does not matter.
+- **Change or remove**: edit the JSON by hand (saved rules are plain entries in `allow`); it takes
+  effect on the next call. Nothing in the UI removes rules or touches the global file.
+- **Global or project?** The global file is your baseline for every project; the project file
+  holds what is specific to one repository and **replaces** the global lists (see above), so
+  copy over the defaults you still need. An untrusted project's file is ignored.
+- **Writing rules**: prefer the narrowest rule that does the job (`shell:npm run build` over
+  `shell:npm run *`). Use `deny` for what must never run: it beats every allow rule and any
+  approval, and nothing is asked.
+- **A call still asks although you have a rule?** Every sub-command of the line must match; calls
+  with a redirection, a heredoc or a target outside the project always ask; and check `/allowlist`
+  for warnings (a missing `shell:` prefix, `edit:tmp *` instead of `edit:tmp/*`, …).
+
+### Defaults
+
+Only commands that can neither write nor run another program. Used for any `allow` the files do
+not define, and written into the global file when it is created:
+
+| Group | Rules |
+|---|---|
+| Git (read-only) | `git status *`, `diff *`, `log *`, `show *`, `blame *`, `ls-files *`, `rev-parse *`, `branch --show-current`, `remote -v` |
+| Files and text | `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg -n`, `cut`, `od`, `file`, `stat`, `diff`, `jq`, `realpath`, `basename`, `dirname`, `which` (all `*`) |
+| Shell basics | `cd *`, `pwd *`, `echo *`, `date`, `date +*`, `test *`, `[ *`, `[[ *` |
+| PowerShell | `Get-ChildItem *`, `Get-Content *`, `Select-String *`, `Get-Location`, `Test-Path *` |
+| MCP / Pi | `mcp:docs-mcp-server`, `shell:pi mcp list` |
+
+Every shell rule above is `shell:<command>`. Deny: nothing. **Deliberately left out**: `find`
+(`-exec`, `-delete`; Pi's own `find` tool is never gated anyway), `sed`, `sort`, `xargs`, `sudo`,
+`env`, `sh`/`bash`, `eval`, and anything that runs project code (`npm`, `python`, `node`, …).
+Residual gaps: `git diff|log|show --output=<file>` and `rg --pre <cmd>`; add a `deny` rule if
+that matters to you.
+
+**An existing file is never rewritten**, so a new version's defaults reach only fresh installs.
+If your file still has a rule you want gone (e.g. `shell:find *`), remove it by hand.
+
+### Safety and warnings
+
+- **Invalid file → fail-safe.** It is treated as `{"allow": []}` (nothing auto-allowed, all
+  gated calls ask) and a warning is shown once; it never falls back to the defaults.
+- **Untrusted project → project file ignored**, with a warning: a cloned repository must not
+  widen its own allowlist.
+- **Rule warnings** (shown once and in `/allowlist`; rules are never rewritten, that could widen
+  your permissions, and are still applied as written): the command-only ` *` shorthand in a
+  non-shell rule (`edit:tmp *` → `edit:tmp/*`), a pattern on a tool with no resources
+  (`my-tool:foo` → `my-tool`), and a rule with no scope (`git status *` → `shell:git status *`).
+
+### The approval dialog
+
+| Choice | Effect |
+|---|---|
+| **Allow once** | this call runs; the next identical one asks again |
+| **Allow for session** | identical calls run until the session changes (see below) |
+| **Allow & save rule (project)...** | edit and save a permanent rule (see below) |
+| **Deny** (or Escape) | the call is blocked and the model is told so |
+
+When only part of a compound command made it ask, the dialog says which, above the full command:
+
+```text
+Allowlist gate: allow bash?
+Not covered: npm publish
+Full command: git status | npm publish | ls
 ```
 
-The files are re-read on every tool call, so edits apply immediately (no `/reload`).
-
-**Defaults** (used for any list the files do not define): allow
-`git status/diff/log`, `ls`, `cat`, `pwd`, `echo`, `wc`, `grep`, `tail`, `rg -n`,
-`head -n`, `pi mcp list` and `mcp:docs-mcp-server`; deny nothing. The shell `find` is deliberately
-not included (`find -exec rm …` / `-delete` would run unasked); Pi's read-only `find` tool is
-never gated anyway. The defaults seed the global file only when it is created: an existing file
-is never modified, so remove `shell:find *` by hand if your file already has it.
-An explicit `"allow": []` disables the default allowlist.
-
-**Fail-safe loading.** An invalid file never widens access: it is treated as `{"allow": []}`
-(nothing is auto-allowed, everything gated asks) and a warning is shown once. A project file in
-an untrusted project is ignored, with a warning — otherwise a cloned repository could allow
-itself everything.
-
-**Rule warnings.** Rules that can never match are reported too (once, and in `/allowlist`) instead
-of being rewritten, because a silent rewrite could widen your permissions: the shell-only ` *`
-shorthand in a non-shell rule (`edit:tmp *` → use `edit:tmp/*`), a pattern on a tool whose input
-carries no resources (`my-tool:foo` → use `my-tool`), and a rule with no scope at all
-(`git status *` → use `shell:git status *`). The rule is still applied as written.
+Long commands are cut with `…` in the dialog (the call itself is untouched).
 
 ### "Allow for session"
 
-Session approvals exist **only in memory**: they match the exact same call (tool + target) and
-are dropped on every new/resumed/forked session and on reload.
+Approvals live **only in memory**: they match the exact same call (tool + target) and are dropped
+on every new/resumed/forked session and on reload. A deny rule added meanwhile still wins.
 
 ### "Allow & save rule (project)..."
 
-Makes an approval permanent without hand-editing JSON. Choosing it opens an **editor
-prefilled with the exact rules for this call** — the complete command, never a shortened or
-wildcarded version; clean it up yourself if you want something broader:
+Makes an approval permanent without hand-editing JSON. It opens an **editor prefilled with the
+exact rules for this call** — the complete command, never shortened or wildcarded; broaden it
+yourself if you want:
 
 ```text
 shell:git add .
 shell:git commit -m "wip"
 ```
 
-- **One rule per line.** A compound command (`a && b | c`) is proposed as one rule per
-  sub-command, because that is how rules are matched. Edit, generalize (`shell:git commit *`) or
-  delete lines; a missing `shell:` / `edit:` / `mcp:` prefix is added for you. An empty editor or
-  Escape cancels the save and blocks the call.
-- File edits are proposed as `edit:<project-relative path>`; MCP calls as `mcp:<server>:<tool>`.
-  You can save the specific tool rule as-is or generalize it in the editor to `mcp:<server>`
-  (or `mcp:<server>:*`) to authorize the whole server.
-- The rules are appended to the `"allow"` list of `<project>/.pi/allowlist-gate.json`, effective
-  immediately (also for parallel calls waiting on a dialog). The **global file is never modified**.
-- Project lists replace the global ones, so a **new** project file starts as a copy of your
-  effective global config (nothing you rely on is lost); an existing one keeps all its keys. A
-  project file without `"allow"` inherits the global allowlist before the new rules are added.
-- A project file that cannot be parsed is **never overwritten**: the call you approved runs once,
-  an error explains why nothing was saved, and the file is left for you to fix.
-- Not offered in **untrusted** projects, nor for calls that ask regardless of the allowlist
-  (shell redirections, heredocs, targets outside the project): a saved rule could not change the outcome.
-- Limitation: rules are one line each, so a sub-command with a newline inside quotes cannot be
-  saved as a working rule; use "Allow for session" for those.
+- **One rule per line.** A compound command (`a && b | c`) yields one rule per sub-command *that
+  is not allowed yet*, the way rules are matched. Edit, generalize (`shell:git commit *`) or delete lines; a missing
+  `shell:` / `edit:` / `mcp:` prefix is added. An empty editor or Escape cancels and blocks the call.
+- File edits are proposed as `edit:<project-relative path>`, MCP calls as `mcp:<server>:<tool>`
+  (generalize to `mcp:<server>` to authorize the whole server).
+- Rules are appended to `allow` in `<project>/.pi/allowlist-gate.json`, effective immediately
+  (also for parallel calls waiting on a dialog). **The global file is never modified.**
+- Project lists replace global ones, so a **new** project file starts as a full copy of your
+  effective global config (`enabled`, `allow`, `deny`); an existing one keeps all its keys, and one
+  without `allow` inherits the global allowlist before the new rules are added. From then on the
+  project file is independent: later changes to the global lists do not reach that project.
+- A project file that cannot be parsed is **never overwritten**: the approved call runs once, an
+  error explains why nothing was saved.
+- Not offered in **untrusted** projects, nor for calls that always ask (see
+  [Shell commands](#shell-commands)).
+- Rules are one line each: a sub-command with a newline inside quotes cannot be saved as a
+  working rule; use "Allow for session" for those.
 
 ### Inspection command (`/allowlist`)
 
-Run `/allowlist` in Pi to view a diagnostic report of the effective gate configuration for the
-current project directory:
-
-- **Gate status**: `ENABLED` or `DISABLED`
-- **Project trust**: `Trusted` or `Untrusted` (explaining if `.pi/allowlist-gate.json` is ignored)
-- **Config files**: paths to the global and project configuration files and whether they were found
-- **Deny rules**: full list of effective deny rules
-- **Allow rules**: full list of effective allow rules
-- **Session approvals**: count and details of tool calls approved via "Allow for session" in the current session
-- **Warnings**: any JSON syntax errors, ignored files, and rules that can never match (e.g.
-  `edit:tmp *` instead of `edit:tmp/*`)
-
-Configuration is resolved live, so changes to config files are reflected immediately.
+Shows a live report for the current project: gate `ENABLED`/`DISABLED`; project trust
+(`Trusted`/`Untrusted`, and whether `.pi/allowlist-gate.json` is ignored); global and project
+config paths and whether they exist; effective **deny** and **allow** rules; session approvals;
+and warnings (JSON errors, ignored files, rules that can never match).
 
 ## Known limitations
 
 The gate is a guard rail against mistakes and careless prompts, **not a sandbox**.
 
 - The analysis is static and textual. Wrappers that hide the real command are not unwrapped:
-  `bash -c "rm -rf x"`, `sudo …`, `env …`, `xargs …`, `eval`, script blocks (`{ … }`), aliases.
-  An allow rule like `shell:bash *` or `shell:sudo *` defeats the gate — don't write them.
-- Absolute paths *outside* the project inside an in-project shell command are not detected
-  (only the command text is available); rely on allow/deny rules for those.
-- Symbolic links inside the project that point outside are not resolved.
-- MCP tool names are split at the first `__` after `mcp__<server>`. A server whose name ends
-  with `_`, or contains `__`, is therefore ambiguous. When two tools of a server collide after
-  sanitization, Pi appends a hash suffix to their names, so an exact `mcp:<server>:<tool>` rule
-  (allow *or* deny) does not match those; use a wildcard (`mcp:<server>:<tool>*`).
-- Scope: the gate protects against *dispositive* operations (file changes, shell commands) and
-  calls to *external services* (MCP, extension tools) that may have side effects or costs. Reading
-  is out of scope by design: `read`, `grep`, `find` and `ls` are never gated, including reads
-  outside the project. Use a `deny` rule (e.g. `read`) if you need to block them.
+  `bash -c "rm -rf x"`, `sudo …`, `env …`, `xargs …`, `eval`, `Invoke-Expression`, aliases.
+  An allow rule like `shell:bash *` or `shell:sudo *` defeats the gate — don't write it.
+- In shell rules `*` matches anything, `/` and `..` included: `shell:rm -rf tmp/*` also covers
+  `rm -rf tmp/../src` and `rm -rf tmp/a src`. Keep allow rules for destructive commands narrow.
+- Rules that allow code execution (`shell:python *`, `shell:npm run *`, `shell:./tmp/*`, …) allow
+  whatever that code does; combined with an `edit:` allow on the same folder, the model can write
+  and run anything there.
+- Absolute paths *outside* the project inside an in-project shell command are not detected; use
+  allow/deny rules for those. Symlinks inside the project that point outside are not resolved.
+- MCP tool names are split at the first `__` after `mcp__<server>`, so a server name ending in
+  `_` or containing `__` is ambiguous. When two tools of a server collide after sanitization, Pi
+  appends a hash suffix, and an exact `mcp:<server>:<tool>` rule (allow *or* deny) no longer
+  matches them; use a wildcard (`mcp:<server>:<tool>*`).
+- Scope: the gate covers *dispositive* operations (file changes, shell commands) and calls to
+  *external services* (MCP, extension tools). Reading is out of scope by design: `read`, `grep`,
+  `find` and `ls` are never gated, including outside the project. Use a `deny` rule (e.g. `read`)
+  if you need to block them.
 - For stronger isolation combine it with an OS-level sandbox (see Pi's `sandbox` example).
 
 ## Development
@@ -386,35 +376,33 @@ npm install
 npm run check        # typecheck (tsc) + tests (node --test)
 ```
 
-TypeScript is loaded as-is by Pi (via `jiti`) and by Node's type-stripping in the tests: there is
-no build step. That requires *erasable syntax only* (no `enum`, no constructor parameter
-properties, `import type` for types) and relative imports with explicit `.ts` extensions.
+TypeScript is loaded as-is by Pi (via `jiti`) and by Node's type-stripping in the tests: no build
+step. That requires *erasable syntax only* (no `enum`, no constructor parameter properties,
+`import type` for types) and relative imports with explicit `.ts` extensions.
 
 ```
 extensions/allowlist-gate/
   index.ts    extension entry: tool_call / session_start handlers, /allowlist command, dialog
-  policy.ts   pure matching: rules, wildcards, splitCommands(), evaluate(), normalizeCustomRule()
+  policy.ts   pure matching: rules, wildcards, splitCommands(), normalizeShellSegment(), evaluate()
   paths.ts    pure path normalization and inside/outside-project classification
-  config.ts   JSON file configuration: defaults, global+project merge, saveProjectRules, status report
+  config.ts   JSON configuration: defaults, global+project merge, saveProjectRules, lint, status report
 test/         node --test suites (policy, paths, config, gate wiring with a fake Pi API)
 ```
 
-## Contributing & extending
+### Contributing & extending
 
-Issues and pull requests are welcome. Please run `npm run check` before submitting and keep
-changes focused, commented in English where behavior is not obvious, and covered by tests.
+Issues and pull requests are welcome. Run `npm run check` first; keep changes focused, commented
+in English where behavior is not obvious, and covered by tests. Extension points:
 
-Common extension points:
-
-- **A new rule scope** (e.g. `web:<url>` for a fetch tool): add the tool to the derivation in
-  `targetOf()` (`index.ts`) so it produces resources, then map the scope to the tool names in
-  `applicability()` (`policy.ts`).
-- **A new read-only tool**: add its name to `SAFE_PASSTHROUGH` (`policy.ts`). A `deny` rule
-  still overrides it.
-- **A new configuration key**: extend `FileConfig`/`resolveConfig()` (`config.ts`) and keep
-  the invalid-file behavior fail-safe.
-- **Changing the splitter**: `splitCommands()` must only ever err on the side of *splitting more*
-  — an under-split command can slip past an allowlist. Add a regression test for every bypass.
+- **A new rule scope** (e.g. `web:<url>`): make `targetOf()` (`index.ts`) produce resources for the
+  tool, then map the scope to tool names in `applicability()` (`policy.ts`).
+- **A new read-only tool**: add it to `SAFE_PASSTHROUGH` (`policy.ts`); a `deny` rule still wins.
+- **A new configuration key**: extend `FileConfig`/`resolveConfig()` (`config.ts`) and keep invalid
+  files fail-safe.
+- **The splitter** (`splitCommands()`) must only ever err on the side of *splitting more*: an
+  under-split command can slip past an allowlist. Add a regression test for every bypass.
+- **The default allowlist** (`DEFAULT_ALLOW`): only commands that cannot write or run another
+  program; mind flags such as `-exec`, `-o`, `-i`, `--output`.
 
 ## License
 
