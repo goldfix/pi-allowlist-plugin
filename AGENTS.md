@@ -35,20 +35,22 @@ extensions/
   allowlist-gate/
     index.ts    → extension entry (default factory): `tool_call` + `session_start` handlers,
                   `/allowlist` command, dialog
-    policy.ts   → pure allowlist/denylist matching, `splitCommands()` (no external dependencies)
+    policy.ts   → pure allowlist/denylist matching, `splitCommands()`, `normalizeShellSegment()`
+                  (no external dependencies)
     paths.ts    → pure path normalization + inside/outside-project classification
     config.ts   → configuration resolution (JSON files), status report, `saveProjectRules()`,
                   fail-safe loading, `lintRules()` (warnings for rules that can never match)
 test/
-  policy.test.ts  → pure matching: wildcards, splitCommands (bypass regressions, posix/powershell),
-                    comments/`$'…'`/heredoc regressions, shell/edit/MCP/generic, deny-wins,
-                    forceAsk, passthrough
+  policy.test.ts  → pure matching: wildcards, splitCommands (bypass regressions, posix/powershell,
+                    comments, `$'…'`, script blocks), shell normalization (harmless redirections,
+                    keywords), heredoc, shell/edit/MCP/generic, deny-wins, forceAsk, passthrough
   paths.test.ts   → `~`/`@`/`../`/absolute normalization, inside vs outside the project
   config.test.ts  → file resolution, global+project merge, trust, fail-safe on invalid files,
-                    status report, saveProjectRules (seeding, inheritance, no overwrite), lintRules
-  gate.test.ts    → handler wiring with fake Pi API/UI: allow/ask/deny, session approvals,
-                    serialized dialogs, outside-project, redirections, MCP, trust, disabled gate,
-                    /allowlist command, "Allow & save rule" flow
+                    defaults (coverage + safety), seeding never overwrites, status report,
+                    saveProjectRules (seeding, inheritance, no overwrite), lintRules
+  gate.test.ts    → handler wiring with fake Pi API/UI: allow/ask/deny, session approvals (deny
+                    still wins, no queueing), serialized dialogs, outside-project, redirections,
+                    heredocs, comments, MCP, trust, disabled gate, /allowlist, "Allow & save rule"
 ```
 
 `README.md` is the user-facing documentation (install, rules, config, limitations, contributing):
@@ -78,15 +80,29 @@ Rule syntax is `scope:pattern` with wildcards (`*`, `?`):
 - `shell:<pattern>` — covers **both** `bash` and `powershell` (Pi has no single shell action).
   The entry splits `input.command` with `splitCommands(command, shellKind)`: allow requires
   **EVERY** segment to match, deny triggers on **ANY** match. The splitter is a small recursive
-  scanner: separators `&&` `||` `;` `|` `&`, newlines and parentheses; `$(…)` and (posix only)
-  backticks are scanned recursively, **also inside double quotes**, so inner commands become
-  segments of their own while the outer segment keeps the raw text; quotes and the dialect's
-  escape char (`\` for posix, backtick for PowerShell) are honored. Text the shell treats as inert
-  is consumed verbatim — comments (`#` only at the **start of a word**, tracked by `wordStart`;
-  PowerShell `<# … #>`) and posix `$'…'` (where `\'` is an escaped quote) — because a quote char
-  inside it would otherwise open a phantom string swallowing the following commands.
+  scanner: separators `&&` `||` `;` `|` `&`, newlines and parentheses, plus `{`/`}` in
+  PowerShell (script blocks run code, also as delay-bind arguments of an allowlisted cmdlet;
+  `${var}` is kept). `$(…)` and (posix only) backticks are scanned recursively, **also inside
+  double quotes**, so inner commands become segments of their own while the outer segment keeps
+  the raw text; quotes and the dialect's escape char (`\` for posix, backtick for PowerShell) are
+  honored. `>&` and posix `&>` stay inside the segment (`afterGt` flag), not split at that `&`.
+  Inert text must be consumed whole, because a quote char inside it would otherwise open a phantom
+  string swallowing the following commands: comments (`#` only at the **start of a word**, tracked
+  by `wordStart`; PowerShell `<# … #>`) are **dropped** from the segments (a comment-only line
+  yields no segment), posix `$'…'` (where `\'` is an escaped quote) is kept verbatim.
   **Invariant: the splitter may only err towards splitting more** — an under-split command can
   slip past an allowlist or evade a deny rule. Add a regression test for every bypass found.
+  Then `shellResources()` / `normalizeShellSegment()` reduce each segment to the command that
+  runs (idempotent; `evaluate()` and `targetOf()` both apply it, so rules, dialogs, session keys
+  and proposed rules see the same bare command):
+  - **harmless redirections** are stripped (`stripHarmlessRedirections()`): `2>&1`, `>&2`, `>&-`,
+    `>/dev/null`, `&>/dev/null`; PowerShell `*>$null`, `2>$null`. Whole words only (lookahead
+    `\s|$`), and an fd number only as a word of its own (lookbehind `(?<!\S)`): in
+    `rm tmp2>/dev/null` the `2` belongs to the file name — stripping it would let
+    `shell:rm -rf tmp` match (regression-tested);
+  - **posix reserved words** in front of a command are stripped (`do`, `then`, `else`, `elif`,
+    `if`, `while`, `until`, `time`, `!`, `{`), and `done`/`fi`/`esac`/`}`/`for x in …` headers
+    yield nothing, so a deny on `rm *` sees `… ; do rm -rf x` and `shell:do *` grants nothing.
   Wrappers (`bash -c`, `sudo`, `env`, `xargs`, `eval`) are deliberately not unwrapped
   (documented limitation).
 - `edit:<pattern>` — covers **both** `edit` and `write` (shared scope).
@@ -94,8 +110,9 @@ Rule syntax is `scope:pattern` with wildcards (`*`, `?`):
   (`@` prefix, `~`, `file://`, Git-Bash `/c/…`): project-relative with `/` separators when inside
   the project, absolute with `/` separators when outside.
 - `mcp:<server>` and `mcp:<server>:<tool>` — per-server or per-tool on Pi tool names
-  `mcp__<server>__<tool>`; server and tool patterns are sanitized like Pi does (every char other
-  than letters/digits/`_` → `_`, wildcards kept), so rules can use the tool's documented name. Supports whole-server
+  `mcp__<server>__<tool>`; server and tool patterns go through `sanitizeMcpName()` like Pi does
+  (every char other than letters/digits/`_` → `_`, wildcards kept), so rules can use the tool's
+  documented name. Supports whole-server
   rules (`mcp:docs-mcp-server`, `mcp:docs-*`, `mcp:github:*`) and tool-specific rules
   (`mcp:github:search_*`, `mcp:postgres:read_query`, `mcp:*:read_*`). Whole-server allow can be
   refined with tool-specific deny (e.g. deny `mcp:github:delete_*`). Unlisted MCP calls ask.
@@ -111,6 +128,13 @@ scope prefix (`git status *` → suggest `shell:git status *`). Warnings reach t
 
 Precedence: **deny wins over allow, allow wins over ask.**
 
+`evaluate()` returns, with `ask`, `uncovered`: the normalized resources that made the call ask
+(not allowed, or carrying a redirection/heredoc, or all of them under `forceAsk`). The dialog
+(`dialogTitle()` in `index.ts`) is one line, unless only part of a compound command is uncovered:
+then it adds `Not covered: …` above `Full command: …` (lines clipped at 200 chars). "Allow & save"
+proposes rules only for `uncovered` (already-allowed sub-commands get no new rule). The queue
+re-evaluates, so `uncovered` passed to `ask()` is the fresh one.
+
 **Default allowlist** (`DEFAULT_ALLOW`, `config.ts`): only commands that can neither write nor run
 another program. Never add `find` (`-exec`, `-delete`), `xargs`, `sudo`, `env`, `sh`/`bash`, `eval`;
 `rg --pre` and `git diff --output` are known residual gaps of `rg -n *` / `git diff *`. Pi's own
@@ -119,12 +143,13 @@ global file at creation; existing files are never rewritten (tell the user to ed
 
 Outside-project `edit`/`write` targets always ask, no matter the allowlist — only the denylist can
 hard-block them (`evaluate(..., { forceAsk: true })`; deny is checked first). Same for shell
-commands containing a redirection (`>`): they can write files, so they always ask (deliberately
-coarse, quoted `>` included). Same again for **heredocs** (`<<`) and PowerShell here-strings
-(`@'`/`@"`), see `hasHeredoc()`: the splitter does not parse their bodies, so a quote inside one
-could hide the commands after it — asking is the only safe answer. `targetOf()` and `evaluate()`
-must keep the same triggers (the dialog `hint` hides "Allow & save" because a rule could not help). Known gaps (documented for users): absolute outside paths *inside*
-an in-project shell command, and symlinks pointing outside, are not detectable.
+commands still containing a redirection after normalization (`hasRedirection()`): they can write
+files, so they always ask (deliberately coarse, quoted `>` included). Same again for **heredocs**
+(`<<`) and PowerShell here-strings (`@'`/`@"`), see `hasHeredoc()`: the splitter does not parse
+their bodies, so a quote inside one could hide the commands after it — asking is the only safe
+answer. `targetOf()` and `evaluate()` must keep the same triggers (the dialog `hint` hides "Allow &
+save" because a rule could not help). Known gaps (documented for users): absolute outside paths
+*inside* an in-project shell command, and symlinks pointing outside, are not detectable.
 
 Read-only passthrough (`SAFE_PASSTHROUGH`): `read grep find ls question codemode tool_search` plus
 the MCP resource tools. `codemode` is safe to skip because its sandbox has no fs/network and every
@@ -133,13 +158,18 @@ beats passthrough. **Scope decision (user):** the gate targets dispositive opera
 external services (side effects / costs). Reads are out of scope by design, including reads
 outside the project. Do not add read gating unless the user asks.
 
-Session approvals (`sessionAllowed`, created **inside the factory**, cleared on `session_start`)
-live **only in memory** and match exact `(toolName, resources)` calls. Dialogs are **serialized**
-through a promise queue (Pi runs parallel tool calls) and receive `ctx.signal` so an abort dismisses
-them. Inside the queue the call is re-checked against the session set **and against a freshly
-loaded config**, so a sibling call covered by an approval or a rule saved meanwhile does not ask twice.
+Session approvals (`sessionAllowed`, a key → description map created **inside the factory**,
+cleared on `session_start`) live **only in memory** and match exact `(toolName, resources)` calls.
+They are checked **after** the config verdict (a deny rule added later still wins) and **before**
+queueing (an approved call never waits behind another call's open dialog). Dialogs are
+**serialized** through a promise queue (Pi runs parallel tool calls) and receive `ctx.signal` so an
+abort dismisses them. Inside the queue the call is re-evaluated against a **freshly loaded config**
+first (deny wins), then against the session set, so a sibling call covered by a rule saved or an
+approval granted meanwhile does not ask twice.
 
 **"Allow & save rule (project)..."** (`saveRules()` in `index.ts`, `saveProjectRules()` in `config.ts`):
+- Deferred by the user (**do not implement unasked**): a one-key "save generalized rule"
+  (e.g. `shell:npm run *`) next to the editor option.
 - Offered only if `ctx.isProjectTrusted()` **and** the ask has no `hint` — redirections, heredocs
   and outside-project targets ask regardless of the allowlist, so a saved rule would be useless.
 - Uses `ctx.ui.editor(title, prefill)` (multi-line, **really prefilled**; `ctx.ui.input` only has a
@@ -151,7 +181,9 @@ loaded config**, so a sibling call covered by an approval or a rule saved meanwh
 - Writes **only** `<cwd>/.pi/allowlist-gate.json`; the global file is never modified (it is only
   read, and seeded if missing). Project lists replace wholesale, so the new allowlist starts from
   what the project *effectively* has: its own `allow`, else the global one; a missing file is
-  seeded with the whole effective global config. Write-then-rename, dedup.
+  seeded with the whole effective global config, `deny` and `enabled` included (**user decision**:
+  later global changes do not reach that project — documented, do not change without asking).
+  Write-then-rename, dedup.
 - A project file that fails to parse is **never overwritten** (`saveProjectRules` throws); the
   handler then notifies an error and lets the already-approved call run once (nothing remembered).
 - Escape / empty editor → call blocked, nothing written.
@@ -159,7 +191,8 @@ loaded config**, so a sibling call covered by an approval or a rule saved meanwh
 Configuration (no `ctx.options` in Pi — follow the `sandbox` example pattern): JSON files
 `allowlist-gate.json`, global (`<agent-dir>/extensions/`) merged with project
 (`<cwd>/.pi/`, i.e. host `CONFIG_DIR_NAME`), **project lists replace wholesale**.
-An explicit `"allow": []` disables the defaults.
+An explicit `"allow": []` disables the defaults. Lists are JSON arrays; a string is accepted as one
+rule per line (**never split on commas**: `shell:cut -d, -f1 *`).
 Config is re-read on every `tool_call` (live edits, no reload). The global file is
 **auto-created with the defaults** on first use (`ensureGlobalConfigFile()`, atomic `wx` creation).
 **Security rules:** the project file is honored only when `ctx.isProjectTrusted()` (an untrusted
@@ -193,6 +226,13 @@ Publishing, GitHub releases, and version bumps are the user's commands.
 - Verify through execution: run `npm run check` (typecheck + tests) after every implementation change.
   In this environment `node`/`npm` are not on the shell `PATH`: prepend Pi's bundled Node
   (`export PATH="/c/tc/Program/pi_agent/node:$PATH"`).
+  On macOS use Homebrew's (`export PATH="/opt/homebrew/bin:$PATH"`).
+- Security changes (splitter, normalization, defaults): probe edge cases with throwaway scripts
+  **outside the repo** (e.g. `/tmp/…`), compare the splitter against real `bash -c` when in doubt,
+  and make sure every regression test **fails on the old code** (a test that hangs instead of
+  failing needs an explicit timeout).
+- Rules that widen access are never added or rewritten automatically (defaults included): propose
+  them to the user first. The default denylist stays empty (**user decision**).
 - On doubt: stop, document what is unclear, and ask. Consult Pi docs before guessing.
 
 ## 7. Documentation languages

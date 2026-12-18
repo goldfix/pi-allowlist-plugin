@@ -168,6 +168,64 @@ describe("allowlist gate", () => {
       assert.match(uiCtx.ui.selectCalls[0].title, /redirection/);
     });
 
+    it("a compound command's dialog points at the part that is not covered", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Deny";
+      await handler(bash("git status && npm publish && ls"), uiCtx);
+      const lines = uiCtx.ui.selectCalls[0].title.split("\n");
+      assert.equal(lines[1], "Not covered: npm publish");
+      assert.equal(lines[2], "Full command: git status | npm publish | ls");
+    });
+
+    it("a fully uncovered or single command keeps the one-line dialog", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Deny";
+      await handler(bash("npm publish"), uiCtx);
+      await handler(bash("npm publish && make"), uiCtx);
+      for (const call of uiCtx.ui.selectCalls) assert.ok(!call.title.includes("\n"), call.title);
+    });
+
+    it("a very long command is clipped in the dialog", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Deny";
+      await handler(bash(`git status && npm publish ${"x".repeat(500)}`), uiCtx);
+      for (const line of uiCtx.ui.selectCalls[0].title.split("\n")) assert.ok(line.length < 260, line.length.toString());
+    });
+
+    it("a redirection in a compound command is the part called out", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Deny";
+      await handler(bash("git status && ls > out.txt"), uiCtx);
+      const title = uiCtx.ui.selectCalls[0].title;
+      assert.match(title, /redirection/);
+      assert.match(title, /Not covered: ls > out\.txt/);
+    });
+
+    it("2>&1 and /dev/null are not redirections: allowlisted commands pass silently", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      for (const command of ["git status 2>&1", "git status 2>&1 | grep x", "ls > /dev/null 2>&1"]) {
+        assert.equal(await handler(bash(command), uiCtx), undefined, command);
+      }
+      assert.equal(uiCtx.ui.selectCalls.length, 0);
+    });
+
+    it("when a harmless redirection asks anyway, the dialog shows the bare command and offers saving", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Deny";
+      await handler(bash("git push origin main 2>&1"), uiCtx);
+      assert.equal(uiCtx.ui.selectCalls.length, 1);
+      assert.ok(!/2>&1/.test(uiCtx.ui.selectCalls[0].title));
+      assert.ok(uiCtx.ui.selectCalls[0].options.includes("Allow & save rule (project)..."));
+    });
+
+    it("a loop body is judged as the bare command: the dialog shows it without do/done", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Deny";
+      await handler(bash("for f in a b; do git push $f; done"), uiCtx);
+      assert.equal(uiCtx.ui.selectCalls.length, 1);
+      assert.ok(!/\bdo git\b|\bdone\b/.test(uiCtx.ui.selectCalls[0].title), uiCtx.ui.selectCalls[0].title);
+    });
+
     it("heredocs ask even for allowlisted commands, say why, and cannot be saved as a rule", async () => {
       const uiCtx = makeCtx(cwd, true);
       uiCtx.ui.nextChoice = "Deny";
@@ -177,6 +235,15 @@ describe("allowlist gate", () => {
       assert.equal(uiCtx.ui.selectCalls.length, 1);
       assert.match(uiCtx.ui.selectCalls[0].title, /heredoc/);
       assert.ok(!uiCtx.ui.selectCalls[0].options.includes("Allow & save rule (project)..."));
+    });
+
+    it("comment lines run nothing and ask nothing", async () => {
+      assert.equal(await handler(bash("# show the state first\ngit status\n# done"), ctx), undefined);
+    });
+
+    it("a PowerShell script block cannot ride an allowlisted cmdlet", async () => {
+      const ps = makeEvent("powershell", { command: "Get-ChildItem | Get-Content -Path { Move-Item $_ C:/x -PassThru }" });
+      assert.equal((await handler(ps, ctx))?.block, true);
     });
 
     it("a comment with an apostrophe cannot smuggle a command past the allowlist", async () => {
@@ -236,6 +303,31 @@ describe("allowlist gate", () => {
       assert.equal((await handler(bash("git push origin main"), makeCtx(cwd, false)))?.block, true);
     });
 
+    it("a deny rule added later beats a session approval", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Allow for session";
+      await handler(bash("git push origin main"), uiCtx);
+      writeGlobalConfig({ allow: [], deny: ["shell:git push *"] });
+      assert.equal((await handler(bash("git push origin main"), makeCtx(cwd, false)))?.block, true);
+    });
+
+    it("a session-approved call does not wait behind another call's open dialog", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = "Allow for session";
+      await handler(bash("git push origin main"), uiCtx);
+      let release: (choice: string) => void = () => undefined;
+      uiCtx.ui.select = (title, options) => {
+        uiCtx.ui.selectCalls.push({ title, options });
+        return new Promise((resolve) => (release = resolve));
+      };
+      const pending = handler(bash("npm publish"), uiCtx); // its dialog stays open
+      await new Promise((resolve) => setImmediate(resolve));
+      const timeout = new Promise((resolve) => setTimeout(() => resolve("still queued"), 500).unref());
+      assert.equal(await Promise.race([handler(bash("git push origin main"), uiCtx), timeout]), undefined);
+      release("Deny");
+      assert.equal((await pending)?.block, true);
+    });
+
     it("parallel identical calls open a single dialog", async () => {
       const uiCtx = makeCtx(cwd, true);
       uiCtx.ui.nextChoice = "Allow for session";
@@ -280,6 +372,14 @@ describe("allowlist gate", () => {
       await handler(bash("git add . && git commit -m wip"), uiCtx);
       assert.equal(uiCtx.ui.editorCalls[0].prefill, "shell:git add .\nshell:git commit -m wip");
       assert.equal(await passesFromFileOnly(bash("git add . && git commit -m wip")), undefined);
+    });
+
+    it("proposes only the sub-commands that are not allowed yet", async () => {
+      const uiCtx = makeCtx(cwd, true);
+      uiCtx.ui.nextChoice = SAVE;
+      uiCtx.ui.editorAnswer = (prefill) => prefill;
+      await handler(bash("git status && git add . && ls"), uiCtx); // `git status` and `ls` are defaults
+      assert.equal(uiCtx.ui.editorCalls[0].prefill, "shell:git add .");
     });
 
     it("lets the user generalize or delete proposed lines", async () => {
